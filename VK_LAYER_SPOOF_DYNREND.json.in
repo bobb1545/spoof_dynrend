@@ -1,0 +1,17 @@
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_SPOOF_DYNREND",
+    "type": "GLOBAL",
+    "library_path": "./@VK_LAYER_LIB_FILE@",
+    "api_version": "1.2.0",
+    "implementation_version": "1",
+    "description": "Spoofs older Vulkan API and hides dynamic rendering extensions",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+    },
+    "disable_environment": {
+      "DISABLE_LAYER_SPOOF_DYNREND": ""
+    }
+  }
+}
