@@ -18,11 +18,25 @@
 
 #if defined(_WIN32)
 #  define VK_LAYER_EXPORT __declspec(dllexport)
+#  include <windows.h>
+#  define LAYER_LOG(msg) OutputDebugStringA(msg)
 #else
 #  define VK_LAYER_EXPORT __attribute__((visibility("default")))
+#  include <pthread.h>
+#  define LAYER_LOG(msg) fprintf(stderr, "%s", msg)
+#endif
+
+#ifdef __cplusplus
+extern "C" {
 #endif
 
 #define LAYER_NAME "VK_LAYER_SPOOF_DYNREND"
+
+#ifndef VK_MAKE_API_VERSION
+#  define VK_MAKE_API_VERSION(variant, major, minor, patch) \
+    ((((uint32_t)(variant)) << 29) | (((uint32_t)(major)) << 22) | \
+     (((uint32_t)(minor)) << 12) | ((uint32_t)(patch)))
+#endif
 
 /*
  * Adjust this single constant to test different driver levels.
@@ -30,6 +44,70 @@
  * if you target older headers, use VK_MAKE_VERSION instead.
  */
 #define SPOOF_API_VERSION VK_MAKE_API_VERSION(0, 1, 2, 0)
+
+#ifndef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES
+#  define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES ((VkStructureType)1000451000)
+#endif
+
+#ifndef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES
+#  define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES ((VkStructureType)49)
+#endif
+
+#ifndef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR
+#  define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR ((VkStructureType)1000453000)
+#endif
+
+#ifndef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT
+#  define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT ((VkStructureType)1000454000)
+#endif
+
+typedef struct SpoofBaseOutStructure {
+    VkStructureType sType;
+    struct SpoofBaseOutStructure* pNext;
+} SpoofBaseOutStructure;
+
+#ifndef VK_VERSION_1_3
+typedef struct VkPhysicalDeviceDynamicRenderingFeatures {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 dynamicRendering;
+    VkBool32 dynamicRenderingLocalRead;
+} VkPhysicalDeviceDynamicRenderingFeatures;
+
+typedef struct VkPhysicalDeviceVulkan13Features {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 robustImageAccess;
+    VkBool32 inlineUniformBlock;
+    VkBool32 descriptorBindingInlineUniformBlockUpdateAfterBind;
+    VkBool32 pipelineCreationCacheControl;
+    VkBool32 privateData;
+    VkBool32 shaderDemoteToHelperInvocation;
+    VkBool32 shaderTerminateInvocation;
+    VkBool32 subgroupSizeControl;
+    VkBool32 computeFullSubgroups;
+    VkBool32 synchronization2;
+    VkBool32 textureCompressionASTC_HDR;
+    VkBool32 shaderZeroInitializeWorkgroupMemory;
+    VkBool32 dynamicRendering;
+} VkPhysicalDeviceVulkan13Features;
+#endif
+
+#ifndef VK_KHR_dynamic_rendering_local_read
+typedef struct VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 dynamicRenderingLocalRead;
+} VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR;
+#endif
+
+#ifndef VK_EXT_dynamic_rendering_unused_attachments
+typedef struct VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 dynamicRenderingUnusedAttachments;
+} VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT;
+#endif
 
 typedef struct InstanceState {
     VkInstance instance;
@@ -44,8 +122,42 @@ typedef struct InstanceState {
 } InstanceState;
 
 static InstanceState* g_instances = NULL;
+static PFN_vkEnumerateDeviceExtensionProperties g_nextEnumerateDeviceExtensionProperties = NULL;
+static PFN_vkGetPhysicalDeviceProperties g_nextGetPhysicalDeviceProperties = NULL;
+static PFN_vkGetPhysicalDeviceProperties2 g_nextGetPhysicalDeviceProperties2 = NULL;
+static PFN_vkGetPhysicalDeviceFeatures2 g_nextGetPhysicalDeviceFeatures2 = NULL;
 
-static InstanceState* find_instance(VkInstance instance)
+#if defined(_WIN32)
+static CRITICAL_SECTION g_mutex;
+static volatile LONG g_mutex_initialized = 0;
+
+static void ensure_mutex_init(void) {
+    if (InterlockedCompareExchange(&g_mutex_initialized, 1, 0) == 0) {
+        InitializeCriticalSection(&g_mutex);
+    }
+}
+
+static void lock_mutex(void) {
+    ensure_mutex_init();
+    EnterCriticalSection(&g_mutex);
+}
+
+static void unlock_mutex(void) {
+    LeaveCriticalSection(&g_mutex);
+}
+#else
+static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void lock_mutex(void) {
+    pthread_mutex_lock(&g_mutex);
+}
+
+static void unlock_mutex(void) {
+    pthread_mutex_unlock(&g_mutex);
+}
+#endif
+
+static InstanceState* find_instance_locked(VkInstance instance)
 {
     for (InstanceState* s = g_instances; s != NULL; s = s->next) {
         if (s->instance == instance)
@@ -54,29 +166,44 @@ static InstanceState* find_instance(VkInstance instance)
     return NULL;
 }
 
+static InstanceState* find_instance(VkInstance instance)
+{
+    lock_mutex();
+    InstanceState* s = find_instance_locked(instance);
+    unlock_mutex();
+    return s;
+}
+
 static InstanceState* add_instance(VkInstance instance)
 {
     InstanceState* s = (InstanceState*)calloc(1, sizeof(InstanceState));
     if (s == NULL)
         return NULL;
     s->instance = instance;
+    
+    lock_mutex();
     s->next = g_instances;
     g_instances = s;
+    unlock_mutex();
+    
     return s;
 }
 
 static void remove_instance(VkInstance instance)
 {
+    lock_mutex();
     InstanceState** pp = &g_instances;
     while (*pp != NULL) {
         if ((*pp)->instance == instance) {
             InstanceState* victim = *pp;
             *pp = victim->next;
             free(victim);
+            unlock_mutex();
             return;
         }
         pp = &(*pp)->next;
     }
+    unlock_mutex();
 }
 
 static bool is_spoofed_extension(const char* name)
@@ -122,12 +249,18 @@ spoof_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
         return VK_SUCCESS;
     }
 
-    InstanceState* st = g_instances;
-    if (st == NULL || st->pfnNextEnumerateDeviceExtensionProperties == NULL)
+    InstanceState* st = find_instance(VK_NULL_HANDLE);
+    PFN_vkEnumerateDeviceExtensionProperties pfnNext = NULL;
+    
+    if (st != NULL)
+        pfnNext = st->pfnNextEnumerateDeviceExtensionProperties;
+    else
+        pfnNext = g_nextEnumerateDeviceExtensionProperties;
+
+    if (pfnNext == NULL)
         return VK_ERROR_INITIALIZATION_FAILED;
 
-    VkResult res = st->pfnNextEnumerateDeviceExtensionProperties(
-        physicalDevice, pLayerName, pPropertyCount, pProperties);
+    VkResult res = pfnNext(physicalDevice, pLayerName, pPropertyCount, pProperties);
 
     if (pProperties == NULL)
         return res;
@@ -155,11 +288,20 @@ spoof_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
     if (pProperties == NULL)
         return;
 
-    InstanceState* st = g_instances;
-    if (st == NULL || st->pfnNextGetPhysicalDeviceProperties == NULL)
-        return;
+    InstanceState* st = find_instance(VK_NULL_HANDLE);
+    PFN_vkGetPhysicalDeviceProperties pfnNext = NULL;
+    
+    if (st != NULL)
+        pfnNext = st->pfnNextGetPhysicalDeviceProperties;
+    else
+        pfnNext = g_nextGetPhysicalDeviceProperties;
 
-    st->pfnNextGetPhysicalDeviceProperties(physicalDevice, pProperties);
+    if (pfnNext == NULL) {
+        memset(pProperties, 0, sizeof(*pProperties));
+        return;
+    }
+
+    pfnNext(physicalDevice, pProperties);
 
     if (pProperties->apiVersion > SPOOF_API_VERSION)
         pProperties->apiVersion = SPOOF_API_VERSION;
@@ -172,11 +314,20 @@ spoof_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
     if (pProperties == NULL)
         return;
 
-    InstanceState* st = g_instances;
-    if (st == NULL || st->pfnNextGetPhysicalDeviceProperties2 == NULL)
-        return;
+    InstanceState* st = find_instance(VK_NULL_HANDLE);
+    PFN_vkGetPhysicalDeviceProperties2 pfnNext = NULL;
+    
+    if (st != NULL)
+        pfnNext = st->pfnNextGetPhysicalDeviceProperties2;
+    else
+        pfnNext = g_nextGetPhysicalDeviceProperties2;
 
-    st->pfnNextGetPhysicalDeviceProperties2(physicalDevice, pProperties);
+    if (pfnNext == NULL) {
+        memset(pProperties, 0, sizeof(*pProperties));
+        return;
+    }
+
+    pfnNext(physicalDevice, pProperties);
 
     if (pProperties->properties.apiVersion > SPOOF_API_VERSION)
         pProperties->properties.apiVersion = SPOOF_API_VERSION;
@@ -189,13 +340,22 @@ spoof_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
     if (pFeatures == NULL)
         return;
 
-    InstanceState* st = g_instances;
-    if (st == NULL || st->pfnNextGetPhysicalDeviceFeatures2 == NULL)
+    InstanceState* st = find_instance(VK_NULL_HANDLE);
+    PFN_vkGetPhysicalDeviceFeatures2 pfnNext = NULL;
+    
+    if (st != NULL)
+        pfnNext = st->pfnNextGetPhysicalDeviceFeatures2;
+    else
+        pfnNext = g_nextGetPhysicalDeviceFeatures2;
+
+    if (pfnNext == NULL) {
+        memset(pFeatures, 0, sizeof(*pFeatures));
         return;
+    }
 
-    st->pfnNextGetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
+    pfnNext(physicalDevice, pFeatures);
 
-    VkBaseOutStructure* pNext = (VkBaseOutStructure*)pFeatures->pNext;
+    SpoofBaseOutStructure* pNext = (SpoofBaseOutStructure*)pFeatures->pNext;
     while (pNext != NULL) {
         switch (pNext->sType) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
@@ -206,19 +366,15 @@ spoof_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
             ((VkPhysicalDeviceVulkan13Features*)pNext)->dynamicRendering = VK_FALSE;
             break;
 
-#if defined(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR)
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR:
             ((VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR*)pNext)
                 ->dynamicRenderingLocalRead = VK_FALSE;
             break;
-#endif
 
-#if defined(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT)
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT:
             ((VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT*)pNext)
                 ->dynamicRenderingUnusedAttachments = VK_FALSE;
             break;
-#endif
 
         default:
             break;
@@ -239,12 +395,14 @@ spoof_CreateInstance(const VkInstanceCreateInfo* pCreateInfo,
     if (pCreateInfo->pApplicationInfo != NULL &&
         pCreateInfo->pApplicationInfo->apiVersion != 0 &&
         pCreateInfo->pApplicationInfo->apiVersion > SPOOF_API_VERSION) {
-        fprintf(stderr,
-                "[%s] vkCreateInstance: application requests apiVersion 0x%x "
-                "but layer spoofs 0x%x; this will likely fail in the next layer\n",
-                LAYER_NAME,
-                pCreateInfo->pApplicationInfo->apiVersion,
-                SPOOF_API_VERSION);
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "[%s] vkCreateInstance: application requests apiVersion 0x%x "
+                 "but layer spoofs 0x%x\n",
+                 LAYER_NAME,
+                 pCreateInfo->pApplicationInfo->apiVersion,
+                 SPOOF_API_VERSION);
+        LAYER_LOG(msg);
     }
 
     VkLayerInstanceCreateInfo* chainInfo =
@@ -293,18 +451,36 @@ spoof_CreateInstance(const VkInstanceCreateInfo* pCreateInfo,
     st->pfnNextGetPhysicalDeviceProcAddr = nextGPDPA;
     st->pfnNextGetDeviceProcAddr =
         (PFN_vkGetDeviceProcAddr)nextGIPA(*pInstance, "vkGetDeviceProcAddr");
+    
     st->pfnNextEnumerateDeviceExtensionProperties =
         (PFN_vkEnumerateDeviceExtensionProperties)
             nextGIPA(*pInstance, "vkEnumerateDeviceExtensionProperties");
+    g_nextEnumerateDeviceExtensionProperties = st->pfnNextEnumerateDeviceExtensionProperties;
+    
     st->pfnNextGetPhysicalDeviceProperties =
         (PFN_vkGetPhysicalDeviceProperties)
             nextGIPA(*pInstance, "vkGetPhysicalDeviceProperties");
+    g_nextGetPhysicalDeviceProperties = st->pfnNextGetPhysicalDeviceProperties;
+    
     st->pfnNextGetPhysicalDeviceProperties2 =
         (PFN_vkGetPhysicalDeviceProperties2)
             nextGIPA(*pInstance, "vkGetPhysicalDeviceProperties2");
+    
+    if (st->pfnNextGetPhysicalDeviceProperties2 == NULL)
+        st->pfnNextGetPhysicalDeviceProperties2 =
+            (PFN_vkGetPhysicalDeviceProperties2)
+                nextGIPA(*pInstance, "vkGetPhysicalDeviceProperties2KHR");
+    g_nextGetPhysicalDeviceProperties2 = st->pfnNextGetPhysicalDeviceProperties2;
+    
     st->pfnNextGetPhysicalDeviceFeatures2 =
         (PFN_vkGetPhysicalDeviceFeatures2)
             nextGIPA(*pInstance, "vkGetPhysicalDeviceFeatures2");
+    
+    if (st->pfnNextGetPhysicalDeviceFeatures2 == NULL)
+        st->pfnNextGetPhysicalDeviceFeatures2 =
+            (PFN_vkGetPhysicalDeviceFeatures2)
+                nextGIPA(*pInstance, "vkGetPhysicalDeviceFeatures2KHR");
+    g_nextGetPhysicalDeviceFeatures2 = st->pfnNextGetPhysicalDeviceFeatures2;
 
     if (st->pfnNextGetPhysicalDeviceProcAddr == NULL) {
         st->pfnNextGetPhysicalDeviceProcAddr =
@@ -437,6 +613,7 @@ vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* pVersionStruct
 
     pVersionStruct->pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
     pVersionStruct->pfnGetDeviceProcAddr = NULL;
+    
     if (pVersionStruct->loaderLayerInterfaceVersion >= 2)
         pVersionStruct->pfnGetPhysicalDeviceProcAddr = vkGetPhysicalDeviceProcAddr;
     else
@@ -444,3 +621,7 @@ vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* pVersionStruct
 
     return VK_SUCCESS;
 }
+
+#ifdef __cplusplus
+}
+#endif
