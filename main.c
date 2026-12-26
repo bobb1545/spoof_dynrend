@@ -40,7 +40,7 @@ extern "C" {
 
 /*
  * Adjust this single constant to test different driver levels.
- * Note: VK_MAKE_API_VERSION is available since Vulkan 1.2.140 headers;
+ * Note: VK_MAKE_API_VERSION is available since Vulkan 1.2.140 headers
  * if you target older headers, use VK_MAKE_VERSION instead.
  */
 #define SPOOF_API_VERSION VK_MAKE_API_VERSION(0, 1, 2, 0)
