@@ -49,10 +49,9 @@ Read these before opening an issue:
   is higher than `SPOOF_API_VERSION`, the layer logs a warning to `stderr` and
   lets the next layer/driver decide. Creation may fail with
   `VK_ERROR_INCOMPATIBLE_DRIVER`; that is expected.
-- **Not thread-safe for instance creation / destruction.** Don't race
-  `vkCreateInstance` / `vkDestroyInstance` against anything. Multiple
-  instances work sequentially; physical-device lookups resolve against the
-  most recently created instance.
+- **Thread-safe instance management.** Instance creation/destruction and
+  physical-device lookups are protected by a mutex (`CRITICAL_SECTION` on
+  Windows, `pthread_mutex_t` on POSIX). Safe to call from multiple threads.
 - **Does not fake hardware capabilities.** It only lies about the API version
   and the two things above. `deviceName`, `driverVersion`, queue families,
   memory heaps, etc. are reported verbatim.
